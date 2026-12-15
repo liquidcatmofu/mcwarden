@@ -22,7 +22,7 @@ Commands: status, start, stop, restart, agent, state, version, help
 Global options: -c, --config <path>  -s, --server <name>  --json
 State: state show | state clean
 Start: --start-timeout=120s [--no-wait]
-Stop: --stop-timeout=120s
+Stop: --stop-timeout=120s [--if-generation <key>]
 Restart: --stop-timeout=120s --term [--term-timeout=30s]
          --kill --force [--kill-timeout=10s]
          --start-timeout=120s [--no-wait]
@@ -87,12 +87,15 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, load Loader)
 	asJSON := flags.Bool("json", false, "emit JSON")
 	var stopTimeout, termTimeout, killTimeout, startTimeout time.Duration
 	var term, kill, force, noWait bool
+	var ifGeneration string
+	var hasIfGeneration bool
 	switch command {
 	case "start":
 		flags.BoolVar(&noWait, "no-wait", false, "return after process launch without waiting for Minecraft startup")
 		flags.DurationVar(&startTimeout, "start-timeout", 120*time.Second, "Minecraft startup wait timeout")
 	case "stop":
 		flags.DurationVar(&stopTimeout, "stop-timeout", 120*time.Second, "graceful stop timeout")
+		flags.StringVar(&ifGeneration, "if-generation", "", "only stop when the running generation matches key")
 	case "restart":
 		flags.DurationVar(&stopTimeout, "stop-timeout", 120*time.Second, "graceful stop timeout")
 		flags.BoolVar(&noWait, "no-wait", false, "return after process launch without waiting for Minecraft startup")
@@ -109,9 +112,16 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, load Loader)
 		}
 		return 2
 	}
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "if-generation" {
+			hasIfGeneration = true
+		}
+	})
 	var data any
 	if flags.NArg() != 0 || (force && !kill) {
 		err = app.ErrInvalid
+	} else if hasIfGeneration && ifGeneration == "" {
+		err = fmt.Errorf("--if-generation must not be empty: %w", app.ErrInvalid)
 	} else {
 		service, loadErr := load(globals.config, globals.server)
 		if loadErr != nil {
@@ -123,7 +133,11 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, load Loader)
 			case "start":
 				data, err = service.Start(ctx, app.StartOptions{StartTimeout: startTimeout, NoWait: noWait})
 			case "stop":
-				data, err = service.Stop(ctx, app.StopOptions{Timeout: stopTimeout})
+				opts := app.StopOptions{Timeout: stopTimeout}
+				if hasIfGeneration {
+					opts.IfGeneration = &ifGeneration
+				}
+				data, err = service.Stop(ctx, opts)
 			case "restart":
 				escalation := app.StopOnly
 				if term {

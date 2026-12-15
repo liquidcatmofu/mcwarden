@@ -51,7 +51,10 @@ path = "/srv/minecraft/logs/latest.log"
 ```sh
 mcwarden -c ./config.toml -s rail status
 mcwarden status -s rail --json
+mcwarden -s rail stop --if-generation <key>
 ```
+
+`status --json` は `data.runtime.generation` に現在の実行世代のopaqueな識別子を返します（`Runtime.State`による状態確認・所有権検証後に`runtime.Generational`から取得）。readiness observerの有無には依存せず、readiness判定と同じ世代キーを利用し、世代取得のために`agent`は起動しません。停止中・unknown・非対応Runtime・世代取得不能の場合は `generation: null` となります。世代取得不能は`Runtime.State`取得不能（status自体のエラー）と区別され、status自体は終了コード0で`runtime.state`を返します。利用者は世代キーの内部構造を解析せず、opaqueな値として扱ってください。
 
 `[servers.<name>.minecraft]`が無い場合、Minecraft Controlとreadinessはどちらもunsupportedのままです。`control`と`readiness`は独立した設定です。`control = "rcon"`には`[servers.<name>.minecraft.rcon]`と`password_file`、`readiness = "log"`には`[servers.<name>.minecraft.log]`と`path`が必要です。未知のcontrol名・readiness名や未知のTOMLキーは設定エラーになります。
 
@@ -122,7 +125,9 @@ RCONはMinecraftへのcommand transport専用です。Runtimeがプロセスの�
 
 RCONはplaintext transportです。loopback、または信頼できる暗号化されたネットワーク内でのみ使用し、インターネットへ直接公開しないでください。
 
-`mcwarden stop`はRCONで`stop`を送信したあと、`Runtime.Wait`でプロセス終了を待ちます。タイムアウトしても`stop`自身はSIGTERM/SIGKILLへescalateしません。通信失敗・認証失敗・呼び出し元のキャンセルもescalationの理由にしません。
+`mcwarden stop`はRCONで`stop`を送信したあと、`Runtime.Wait`でプロセス終了を待ちます。タイムアウトしても`stop`自身はSIGTERM/SIGKILLへescalateしません。通信失敗・認証失敗・呼び出し元のキャンセル・世代不一致もescalationの理由にしません。
+
+`mcwarden -s rail stop --if-generation <key>` を指定すると、server単位のmutation lockを取得したあと、現在の実行世代が `<key>` と一致する場合だけ停止を実行します。初回の世代照合はdesired stateおよびexit intentの更新前に行い、世代不一致（終了コード1）・世代不明/取得不能（終了コード1）・非対応Runtime（終了コード5）・停止中（終了コード3）では停止を拒否します。明示的に空の世代キー（`--if-generation=""` 等）を指定した場合は引数エラー（終了コード2）です。RCONで`stop`を送信する直前にもpin済み対象の状態と世代を再検証し、変更や終了を検出した場合はRCON送信を抑止します。`--if-generation` を省略した場合は従来の無条件`stop`の意味論を維持します。なお、RCON通信と外部からのPodman操作・systemdによる再起動は原子的ではないため、再検証とRCON配送の間のTOCTOUを完全には解消できません（現行のPodman世代キーはfull container IDベースのため、同一IDのコンテナ再起動との区別も対象外です）。
 
 `mcwarden restart --no-wait`は次の順に進みます。
 

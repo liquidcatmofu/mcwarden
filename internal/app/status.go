@@ -9,7 +9,8 @@ import (
 )
 
 type RuntimeStatus struct {
-	State runtime.State `json:"state"`
+	State      runtime.State `json:"state"`
+	Generation *string       `json:"generation"`
 }
 
 type MinecraftStatus struct {
@@ -23,11 +24,14 @@ type Status struct {
 	Minecraft MinecraftStatus `json:"minecraft"`
 }
 
-// Status preserves runtime information when optional Minecraft control or
-// readiness observation fails. Failure to determine the runtime state is an
-// error, not a healthy empty status. Capabilities compose command support from
-// the Control transport and readiness support from the generation-scoped
-// observer; neither is inferred from the other.
+// Status preserves runtime information when optional Minecraft control,
+// readiness observation, or generation retrieval fails. Failure to determine
+// the runtime state is an error, not a healthy empty status. Generation is
+// retrieved after Runtime.State establishes liveness and ownership, does not
+// depend on a readiness observer, and is shared with readiness observation.
+// Capabilities compose command support from the Control transport and
+// readiness support from the generation-scoped observer; neither is inferred
+// from the other.
 func (s Service) Status(ctx context.Context) (Status, error) {
 	status := Status{Runtime: RuntimeStatus{State: runtime.Unknown}, Minecraft: MinecraftStatus{State: minecraft.Unknown}}
 	if err := ctx.Err(); err != nil {
@@ -43,6 +47,22 @@ func (s Service) Status(ctx context.Context) (Status, error) {
 	status.Runtime.State = state
 	if state == runtime.Stopped {
 		status.Minecraft.State = minecraft.Stopped
+	}
+
+	var generation string
+	var hasGeneration bool
+	var generationErr error
+	if state == runtime.Running {
+		generation, hasGeneration, generationErr = s.generation(ctx)
+		if ctx.Err() != nil {
+			return status, ctx.Err()
+		}
+		if generationErr == nil && hasGeneration && generation != "" {
+			key := generation
+			status.Runtime.Generation = &key
+		} else {
+			hasGeneration = false
+		}
 	}
 
 	var caps minecraft.Capabilities
@@ -71,13 +91,9 @@ func (s Service) Status(ctx context.Context) (Status, error) {
 		return status, nil
 	}
 	if s.Observer != nil && state == runtime.Running {
-		generation, ok, err := s.generation(ctx)
-		if ctx.Err() != nil {
-			return status, ctx.Err()
-		}
-		if err != nil {
-			status.Minecraft.Error = err.Error()
-		} else if ok {
+		if generationErr != nil {
+			status.Minecraft.Error = generationErr.Error()
+		} else if hasGeneration {
 			observed, err := s.Observer.State(ctx, generation)
 			if ctx.Err() != nil {
 				return status, ctx.Err()

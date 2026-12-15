@@ -4,7 +4,8 @@
 
 ## 停止と再起動
 
-- `stop`はRCONでMinecraftの`stop`を送り、正常停止要求と終了待機だけを行う。タイムアウトしてもシグナルを送らない。
+- `stop`はRCONでMinecraftの`stop`を送り、正常停止要求と終了待機だけを行う。タイムアウトや世代不一致でもシグナルを送らない。
+- `stop --if-generation <key>`（`StopOptions.IfGeneration`）はserver単位のmutation lockを取得したうえで`Runtime.State`による状態確認・所有権検証後に`runtime.Generational`と照合し、一致した場合のみ停止を進める。初回の世代照合はdesired stateおよびexit intentの更新前に行い、不一致は`ErrGenerationMismatch`（終了コード1）、世代不明は`ErrStateUnknown`（終了コード1）、`Generational`非対応は`ErrUnsupported`（終了コード5）、停止中は`ErrNotRunning`（終了コード3）、明示的な空文字指定は`ErrInvalid`（終了コード2）で拒否する。RCON `stop`送信直前にもpin済み対象の状態と世代を再検証し、状態変化や世代変更を検出した場合はprepared exit intentを可能な範囲で掃除してRCON送信を抑止する。`--if-generation`省略時は従来の無条件`stop`の意味論を維持する。外部からのPodman操作やsystemdによる再起動はRCON配送と原子的ではないため、再検証後のTOCTOUは完全には解消できない。
 - `restart`の既定動作も正常停止のみ。`--term`でSIGTERMまで、`--kill --force`でSIGKILLまで許可する。
 - 指定した段階の待機が期限を超えた場合だけ次へ進む。通信失敗・認証失敗・権限エラー・呼び出し元のキャンセルでは進まない。
 - `Command`の成功は配送受付を意味し、コマンドの効果完了を待たない。`stop`は認証後にcommand packetを完全にwriteできた時点で成功とする。終了確認は`Runtime.Wait`が行う。
@@ -19,9 +20,9 @@ RuntimeのWaitは期限切れ後も再度呼べる必要がある。シグナル
 
 ## statusとCLI
 
-Runtimeの状態取得失敗はエラー。Minecraft側の取得失敗は部分結果の`minecraft.error`に残し、statusは成功扱いとする。`capabilities.command`はControl transport、`capabilities.readiness`はgeneration-scoped Observerの有無から独立に合成する。JSONでは未取得のcapabilitiesをnullにする。
+Runtimeの状態取得失敗はエラー。`data.runtime.generation`は`Runtime.State`による状態確認・所有権検証後に`runtime.Generational`から取得するopaqueな世代キーであり、readiness observerの有無に依存せず、readiness判定でも同じ世代キーを再利用する（`agent`は起動しない）。停止中・`unknown`・`Generational`非対応・世代取得不能の場合は`generation: null`とする。世代取得不能はRuntime状態取得不能と区別してstatus自体は終了コード0のまま返し、observerが設定されている場合のみ`minecraft.error`へ記録する。Minecraft側の取得失敗は部分結果の`minecraft.error`に残し、statusは成功扱いとする。`capabilities.command`はControl transport、`capabilities.readiness`はgeneration-scoped Observerの有無から独立に合成する。JSONでは未取得のcapabilitiesをnullにする。
 
-終了コードは0=成功、1=一般エラー、2=引数不正、3=停止中、4=タイムアウト、5=非対応、6=権限不足、9=確認必要、10=外部ツール失敗、130=キャンセル。7/8のhealth判定は未実装。
+終了コードは0=成功、1=一般エラー（`ErrGenerationMismatch` / `ErrStateUnknown` / `state.ErrBusy`等を含む）、2=引数不正、3=停止中、4=タイムアウト、5=非対応、6=権限不足、9=確認必要、10=外部ツール失敗、130=キャンセル。7/8のhealth判定は未実装。
 
 `-i`・`-y`・確認UI、health判定、監視・バックアップ、パッケージマネージャー連携は次の段階。`-y`は将来もシグナル送信の許可には使わない。CLIの引数解析エラーはstderr、正常に解析できた`--json`操作の結果はstdoutへJSONで出す。`mcwarden start`は既定でMinecraftの起動完了まで待ち、observerが無ければ起動前に終了コード5を返す。`--no-wait`はプロセス起動後に返るが、readiness observerがあればPrepare/Bindまでは行う。`mcwarden restart`も既定では停止前にreadiness preflightを行い、observerが無ければ終了コード5となる。`--no-wait`はRCONによるgraceful stop後に起動し、observerがあれば新generationへevidenceをbindして返る。`mcwarden state show`は保存済みidentityと分類を表示し、`mcwarden state clean`はstale stateだけを削除する。`kill`のCLI配線はまだ。
 

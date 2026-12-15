@@ -462,3 +462,73 @@ func TestGeneration(t *testing.T) {
 		t.Fatalf("replacement reused key: %q %q err=%v", first, other, err)
 	}
 }
+
+func TestStatusExposesGenerationAfterOwnershipVerification(t *testing.T) {
+	r := scripted(t, inspectStep(cfg.Container, idA, "running"), ownershipStep(t))
+	status, err := (app.Service{Runtime: r}).Status(ctx)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	wantKey, ok, err := r.Generation(ctx)
+	if err != nil || !ok || wantKey == "" {
+		t.Fatalf("generation ok=%v err=%v key=%q", ok, err, wantKey)
+	}
+	if status.Runtime.State != runtime.Running || status.Runtime.Generation == nil || *status.Runtime.Generation != wantKey {
+		t.Fatalf("runtime status=%+v want key=%q", status.Runtime, wantKey)
+	}
+}
+
+func TestConditionalStopReverifiesPinnedContainerBeforeRCON(t *testing.T) {
+	probe := NewWithRunner(cfg, func(context.Context, string, ...string) ([]byte, []byte, error) {
+		t.Fatal("probe must not execute commands")
+		return nil, nil, nil
+	})
+	probe.generationID = idA
+	keyA, ok, err := probe.Generation(ctx)
+	if err != nil || !ok {
+		t.Fatalf("probe generation ok=%v err=%v", ok, err)
+	}
+
+	t.Run("matching pinned container stops after recheck", func(t *testing.T) {
+		r := scripted(t,
+			inspectStep(cfg.Container, idA, "running"),
+			ownershipStep(t),
+			inspectStep(idA, idA, "running"),
+			waitStep("0"),
+		)
+		commands := 0
+		mc := control{command: func(command string) error {
+			commands++
+			return nil
+		}}
+		if _, err := (app.Service{Runtime: r, Minecraft: mc}).Stop(ctx, app.StopOptions{
+			Timeout:      time.Second,
+			IfGeneration: &keyA,
+		}); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		if commands != 1 {
+			t.Fatalf("commands=%d want 1", commands)
+		}
+	})
+
+	t.Run("pinned container exited before RCON suppresses stop even if replacement exists", func(t *testing.T) {
+		// Re-verification inspects the pinned idA rather than the container name,
+		// so an exited/removed idA blocks RCON instead of targeting a replacement.
+		r := scripted(t,
+			inspectStep(cfg.Container, idA, "running"),
+			ownershipStep(t),
+			inspectStep(idA, idA, "exited"),
+		)
+		mc := control{command: func(command string) error {
+			t.Fatalf("RCON %q must not be sent after pinned container exited", command)
+			return nil
+		}}
+		if _, err := (app.Service{Runtime: r, Minecraft: mc}).Stop(ctx, app.StopOptions{
+			Timeout:      time.Second,
+			IfGeneration: &keyA,
+		}); !errors.Is(err, app.ErrNotRunning) {
+			t.Fatalf("err=%v want ErrNotRunning", err)
+		}
+	})
+}

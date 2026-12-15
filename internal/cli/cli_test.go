@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/liquidcatmofu/mcwarden/internal/app"
+	"github.com/liquidcatmofu/mcwarden/internal/minecraft"
+	"github.com/liquidcatmofu/mcwarden/internal/runtime"
 	"github.com/liquidcatmofu/mcwarden/internal/state"
 )
 
@@ -34,6 +36,10 @@ func TestRun(t *testing.T) {
 		{[]string{"restart", "--force", "--json"}, 2, true},
 		{[]string{"restart", "--kill", "--force", "--json"}, 5, true},
 		{[]string{"stop", "--stop-timeout=0s", "--json"}, 2, true},
+		{[]string{"stop", "--if-generation=", "--json"}, 2, true},
+		{[]string{"stop", "--if-generation", "", "--json"}, 2, true},
+		{[]string{"stop", "--if-generation="}, 2, false},
+		{[]string{"stop", "--if-generation"}, 2, false},
 		{[]string{"stop", "--term"}, 2, false},
 		{[]string{"restart", "--no-wait", "--json"}, 5, true},
 		{[]string{"restart", "--start-timeout=0s", "--json"}, 2, true},
@@ -218,6 +224,156 @@ func TestStateLoaderError(t *testing.T) {
 	if code != 2 || stderr.Len() != 0 {
 		t.Fatalf("code=%d stderr=%s", code, &stderr)
 	}
+}
+
+type fakeRuntime struct {
+	state      runtime.State
+	stateErr   error
+	generation string
+	genOK      bool
+	genErr     error
+	stopped    int
+}
+
+func (f *fakeRuntime) Start(context.Context) error                  { return nil }
+func (f *fakeRuntime) State(context.Context) (runtime.State, error) { return f.state, f.stateErr }
+func (f *fakeRuntime) Signal(context.Context, runtime.Signal) error { return nil }
+func (f *fakeRuntime) Wait(context.Context) (runtime.ExitStatus, error) {
+	f.state = runtime.Stopped
+	return runtime.ExitStatus{Known: true}, nil
+}
+func (f *fakeRuntime) Generation(context.Context) (string, bool, error) {
+	return f.generation, f.genOK, f.genErr
+}
+func (f *fakeRuntime) Capabilities(context.Context) (minecraft.Capabilities, error) {
+	return minecraft.Capabilities{Command: true}, nil
+}
+func (f *fakeRuntime) Command(_ context.Context, cmd string) error {
+	if cmd == "stop" {
+		f.stopped++
+	}
+	return nil
+}
+
+type plainRuntime struct {
+	state runtime.State
+}
+
+func (r *plainRuntime) Start(context.Context) error                  { return nil }
+func (r *plainRuntime) State(context.Context) (runtime.State, error) { return r.state, nil }
+func (r *plainRuntime) Signal(context.Context, runtime.Signal) error { return nil }
+func (r *plainRuntime) Wait(context.Context) (runtime.ExitStatus, error) {
+	return runtime.ExitStatus{Known: true}, nil
+}
+
+func TestStatusJSONGeneration(t *testing.T) {
+	t.Run("running exposes opaque generation", func(t *testing.T) {
+		rt := &fakeRuntime{state: runtime.Running, generation: "opaque-gen-key", genOK: true}
+		var out, stderr bytes.Buffer
+		code := Run(context.Background(), []string{"status", "--json"}, &out, &stderr, staticService(app.Service{Runtime: rt}))
+		if code != 0 || stderr.Len() != 0 {
+			t.Fatalf("code=%d stderr=%s", code, &stderr)
+		}
+		var decoded struct {
+			Data struct {
+				Runtime map[string]any `json:"runtime"`
+			} `json:"data"`
+			ExitCode int `json:"exit_code"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if decoded.ExitCode != 0 || decoded.Data.Runtime["state"] != "running" || decoded.Data.Runtime["generation"] != "opaque-gen-key" {
+			t.Fatalf("stdout=%s", &out)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		rt   runtime.Runtime
+		want string
+	}{
+		{"stopped", &fakeRuntime{state: runtime.Stopped, generation: "stale", genOK: true}, "stopped"},
+		{"unknown", &fakeRuntime{state: runtime.Unknown, generation: "stale", genOK: true}, "unknown"},
+		{"non-generational", &plainRuntime{state: runtime.Running}, "running"},
+		{"generation error", &fakeRuntime{state: runtime.Running, genErr: fmt.Errorf("read boot id")}, "running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, stderr bytes.Buffer
+			code := Run(context.Background(), []string{"status", "--json"}, &out, &stderr, staticService(app.Service{Runtime: tc.rt}))
+			if code != 0 || stderr.Len() != 0 {
+				t.Fatalf("code=%d stderr=%s", code, &stderr)
+			}
+			var decoded struct {
+				Data struct {
+					Runtime map[string]any `json:"runtime"`
+				} `json:"data"`
+				ExitCode int `json:"exit_code"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			val, ok := decoded.Data.Runtime["generation"]
+			if decoded.ExitCode != 0 || decoded.Data.Runtime["state"] != tc.want || !ok || val != nil {
+				t.Fatalf("stdout=%s", &out)
+			}
+		})
+	}
+}
+
+func TestStopIfGenerationCLI(t *testing.T) {
+	t.Run("matching generation stops", func(t *testing.T) {
+		rt := &fakeRuntime{state: runtime.Running, generation: "gen-1", genOK: true}
+		var out, stderr bytes.Buffer
+		code := Run(context.Background(), []string{"-s", "rail", "stop", "--if-generation", "gen-1", "--json"}, &out, &stderr, staticService(app.Service{Runtime: rt, Minecraft: rt}))
+		if code != 0 || stderr.Len() != 0 || rt.stopped != 1 {
+			t.Fatalf("code=%d stopped=%d stdout=%s stderr=%s", code, rt.stopped, &out, &stderr)
+		}
+	})
+
+	t.Run("mismatched generation rejected", func(t *testing.T) {
+		rt := &fakeRuntime{state: runtime.Running, generation: "gen-2", genOK: true}
+		var out, stderr bytes.Buffer
+		code := Run(context.Background(), []string{"stop", "-s", "rail", "--if-generation=gen-1", "--json"}, &out, &stderr, staticService(app.Service{Runtime: rt, Minecraft: rt}))
+		if code != 1 || stderr.Len() != 0 || rt.stopped != 0 {
+			t.Fatalf("code=%d stopped=%d stdout=%s stderr=%s", code, rt.stopped, &out, &stderr)
+		}
+		var res response
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.ExitCode != 1 || res.Error == "" {
+			t.Fatalf("response=%+v", res)
+		}
+	})
+
+	t.Run("empty generation rejected before loader", func(t *testing.T) {
+		load := func(string, string) (app.Service, error) {
+			t.Fatal("loader must not be called for empty --if-generation")
+			return app.Service{}, nil
+		}
+		for _, args := range [][]string{
+			{"stop", "--if-generation", "", "--json"},
+			{"stop", "--if-generation=", "--json"},
+			{"-s", "rail", "stop", "--if-generation="},
+		} {
+			var out, stderr bytes.Buffer
+			code := Run(context.Background(), args, &out, &stderr, load)
+			if code != 2 {
+				t.Fatalf("%v: code=%d stdout=%s stderr=%s", args, code, &out, &stderr)
+			}
+		}
+	})
+
+	t.Run("non-generational runtime rejected with exit 5", func(t *testing.T) {
+		rt := &plainRuntime{state: runtime.Running}
+		mc := &fakeRuntime{state: runtime.Running}
+		var out, stderr bytes.Buffer
+		code := Run(context.Background(), []string{"stop", "--if-generation", "gen-1", "--json"}, &out, &stderr, staticService(app.Service{Runtime: rt, Minecraft: mc}))
+		if code != 5 || stderr.Len() != 0 || mc.stopped != 0 {
+			t.Fatalf("code=%d stopped=%d stdout=%s stderr=%s", code, mc.stopped, &out, &stderr)
+		}
+	})
 }
 
 func join(args []string) string { b, _ := json.Marshal(args); return string(b) }
