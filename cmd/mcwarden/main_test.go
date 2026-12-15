@@ -92,8 +92,9 @@ args = ["60"]
 	if code != 0 {
 		t.Fatalf("status code=%d stderr=%s", code, stderr)
 	}
-	if got := runtimeState(t, stdout); got != "running" {
-		t.Fatalf("rehydrated runtime state=%q stdout=%s", got, stdout)
+	gotState, gotGen := runtimeStatus(t, stdout)
+	if gotState != "running" || gotGen == nil || *gotGen == "" {
+		t.Fatalf("rehydrated runtime state=%q generation=%v stdout=%s", gotState, gotGen, stdout)
 	}
 
 	// A second start must refuse the rehydrated generation.
@@ -101,11 +102,20 @@ args = ["60"]
 		t.Fatalf("second start code=%d want 1", code)
 	}
 
+	// Conditional stop with a mismatched generation must reject before touching
+	// Minecraft control and without stopping the running process.
+	if code, _, stderr = run("stop", "--if-generation", "mismatched-generation", "--json", "-c", configPath); code != 1 {
+		t.Fatalf("mismatched stop code=%d want 1 stderr=%s", code, stderr)
+	}
+
 	// Stop and restart cannot proceed without Minecraft control, but they must
 	// see the running generation. Exit 3 would mean the runtime was not
 	// rehydrated and the server looked stopped.
 	if code, _, stderr = run("stop", "-c", configPath); code != 5 {
 		t.Fatalf("stop code=%d want 5 stderr=%s", code, stderr)
+	}
+	if code, _, stderr = run("stop", "--if-generation", *gotGen, "-c", configPath); code != 5 {
+		t.Fatalf("matching stop without control code=%d want 5 stderr=%s", code, stderr)
 	}
 	if code, _, stderr = run("restart", "--no-wait", "-c", configPath); code != 5 {
 		t.Fatalf("restart code=%d want 5 stderr=%s", code, stderr)
@@ -142,8 +152,8 @@ args = ["60"]
 	if code != 0 {
 		t.Fatalf("status after clean code=%d stderr=%s", code, stderr)
 	}
-	if got := runtimeState(t, stdout); got != "stopped" {
-		t.Fatalf("state after clean=%q", got)
+	if gotState, gotGen := runtimeStatus(t, stdout); gotState != "stopped" || gotGen != nil {
+		t.Fatalf("state after clean=%q generation=%v", gotState, gotGen)
 	}
 }
 
@@ -176,19 +186,20 @@ func showState(t *testing.T, run func(...string) (int, []byte, string), want, co
 	return result.Data.Record.PID, result.Data.Record.PGID
 }
 
-func runtimeState(t *testing.T, stdout []byte) string {
+func runtimeStatus(t *testing.T, stdout []byte) (string, *string) {
 	t.Helper()
 	var status struct {
 		Data struct {
 			Runtime struct {
-				State string `json:"state"`
+				State      string  `json:"state"`
+				Generation *string `json:"generation"`
 			} `json:"runtime"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(stdout, &status); err != nil {
 		t.Fatal(err)
 	}
-	return status.Data.Runtime.State
+	return status.Data.Runtime.State, status.Data.Runtime.Generation
 }
 
 func privateDir(t *testing.T) string {

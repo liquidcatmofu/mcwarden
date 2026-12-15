@@ -216,9 +216,9 @@ func TestPreflightNoSideEffects(t *testing.T) {
 		opts StopOptions
 		want error
 	}{
-		{"stopped", fake{state: runtime.Stopped}, StopOptions{time.Second}, ErrNotRunning},
-		{"unknown", fake{state: runtime.Unknown}, StopOptions{time.Second}, ErrStateUnknown},
-		{"unsupported", fake{state: runtime.Running, noCommand: true}, StopOptions{time.Second}, ErrUnsupported},
+		{"stopped", fake{state: runtime.Stopped}, StopOptions{Timeout: time.Second}, ErrNotRunning},
+		{"unknown", fake{state: runtime.Unknown}, StopOptions{Timeout: time.Second}, ErrStateUnknown},
+		{"unsupported", fake{state: runtime.Running, noCommand: true}, StopOptions{Timeout: time.Second}, ErrUnsupported},
 		{"invalid timeout", fake{state: runtime.Running}, StopOptions{}, ErrInvalid},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

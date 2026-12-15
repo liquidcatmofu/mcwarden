@@ -23,6 +23,10 @@ const (
 
 type StopOptions struct {
 	Timeout time.Duration
+	// IfGeneration, when non-nil, requires the running runtime generation to
+	// match its value before sending a Minecraft stop command. A pointer to an
+	// empty string is rejected as ErrInvalid.
+	IfGeneration *string
 }
 
 type StartOptions struct {
@@ -115,9 +119,57 @@ func (s Service) requireRunning(ctx context.Context) error {
 	}
 }
 
-func (s Service) graceful(ctx context.Context, m *mutation, timeout time.Duration, result *Result, operation state.ExitOperation) error {
+func (s Service) verifyGeneration(ctx context.Context, expected string) (string, error) {
+	if expected == "" {
+		return "", fmt.Errorf("expected generation must not be empty: %w", ErrInvalid)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if _, ok := s.Runtime.(runtime.Generational); !ok {
+		return "", fmt.Errorf("runtime does not support generation matching: %w", ErrUnsupported)
+	}
+	generation, ok, err := s.generation(ctx)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil {
+		return "", fmt.Errorf("runtime generation: %w", err)
+	}
+	if !ok || generation == "" {
+		return "", fmt.Errorf("runtime generation is unavailable: %w", ErrStateUnknown)
+	}
+	if generation != expected {
+		return "", fmt.Errorf("%w: running generation does not match requested generation", ErrGenerationMismatch)
+	}
+	return generation, nil
+}
+
+// reverifyGeneration rechecks the pinned runtime's liveness and generation
+// immediately before sending the Minecraft stop command. Because RCON and
+// external runtime mutations (such as podman/systemd restarts) are not
+// transactional, this narrows rather than eliminates the TOCTOU window.
+func (s Service) reverifyGeneration(ctx context.Context, expected string) error {
 	if err := s.requireRunning(ctx); err != nil {
 		return err
+	}
+	_, err := s.verifyGeneration(ctx, expected)
+	return err
+}
+
+func (s Service) graceful(ctx context.Context, m *mutation, timeout time.Duration, expectedGeneration *string, result *Result, operation state.ExitOperation) error {
+	if err := s.requireRunning(ctx); err != nil {
+		return err
+	}
+	var generation string
+	var hasGeneration bool
+	if expectedGeneration != nil {
+		var err error
+		generation, err = s.verifyGeneration(ctx, *expectedGeneration)
+		if err != nil {
+			return err
+		}
+		hasGeneration = true
 	}
 	if s.Minecraft == nil {
 		return ErrUnsupported
@@ -142,14 +194,24 @@ func (s Service) graceful(ctx context.Context, m *mutation, timeout time.Duratio
 	if err := s.saveDesired(ctx, desired); err != nil {
 		return err
 	}
-	generation, hasGeneration, err := s.generation(ctx)
-	if err != nil {
-		return fmt.Errorf("runtime generation: %w", err)
+	if !hasGeneration {
+		generation, hasGeneration, err = s.generation(ctx)
+		if err != nil {
+			return fmt.Errorf("runtime generation: %w", err)
+		}
 	}
 	hasPrepared := false
 	if hasGeneration {
 		hasPrepared, err = s.prepareExitIntent(ctx, generation, operation)
 		if err != nil {
+			return err
+		}
+	}
+	if expectedGeneration != nil {
+		if err := s.reverifyGeneration(ctx, *expectedGeneration); err != nil {
+			if hasPrepared {
+				_ = s.removePreparedExitIntent(ctx, generation, operation)
+			}
 			return err
 		}
 	}
@@ -396,18 +458,25 @@ func (s Service) rollbackStart(ctx context.Context) error {
 	return errors.Join(signalErr, waitErr)
 }
 
-// Stop never sends OS signals, even on timeout or transport failure.
+// Stop never sends OS signals, even on timeout, transport failure, or
+// generation mismatch.
 func (s Service) Stop(ctx context.Context, opts StopOptions) (Result, error) {
 	result := Result{Events: []Event{}, State: minecraft.Unknown}
 	if opts.Timeout <= 0 {
 		return result, fmt.Errorf("stop timeout must be positive: %w", ErrInvalid)
+	}
+	if opts.IfGeneration != nil && *opts.IfGeneration == "" {
+		return result, fmt.Errorf("expected generation must not be empty: %w", ErrInvalid)
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
 	}
 	m, err := s.beginMutation()
 	if err != nil {
 		return result, err
 	}
 	defer m.release()
-	err = s.graceful(ctx, m, opts.Timeout, &result, state.ExitStop)
+	err = s.graceful(ctx, m, opts.Timeout, opts.IfGeneration, &result, state.ExitStop)
 	return result, err
 }
 
@@ -447,7 +516,7 @@ func (s Service) Restart(ctx context.Context, opts RestartOptions) (Result, erro
 	if err := prepareReadiness(ctx, readiness); err != nil {
 		return result, err
 	}
-	err = s.graceful(ctx, m, opts.StopTimeout, &result, state.ExitRestart)
+	err = s.graceful(ctx, m, opts.StopTimeout, nil, &result, state.ExitRestart)
 	termUnsupported := false
 	if errors.Is(err, errWaitTimeout) && ctx.Err() == nil && opts.Escalation >= WithTerm {
 		// Only an unsupported Signal(TERM), not an unsupported Wait or any
