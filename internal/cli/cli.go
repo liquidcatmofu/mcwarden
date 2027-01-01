@@ -24,7 +24,7 @@ State: state show | state clean
 Start: --start-timeout=120s [--no-wait]
 Stop: --stop-timeout=120s [--if-generation <key>]
 Restart: --stop-timeout=120s --term [--term-timeout=30s]
-         --kill --force [--kill-timeout=10s]
+         --kill --force [--kill-timeout=10s] [--escalate-on-stop-error]
          --start-timeout=120s [--no-wait]
 Agent: --interval=2s  (streams events; --json emits JSON Lines)
 
@@ -86,7 +86,7 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, load Loader)
 	flags.SetOutput(stderr)
 	asJSON := flags.Bool("json", false, "emit JSON")
 	var stopTimeout, termTimeout, killTimeout, startTimeout time.Duration
-	var term, kill, force, noWait bool
+	var term, kill, force, noWait, escalateOnStopError bool
 	var ifGeneration string
 	var hasIfGeneration bool
 	switch command {
@@ -103,6 +103,7 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, load Loader)
 		flags.BoolVar(&term, "term", false, "send SIGTERM after graceful timeout")
 		flags.BoolVar(&kill, "kill", false, "escalate through SIGTERM to SIGKILL")
 		flags.BoolVar(&force, "force", false, "authorize SIGKILL (requires --kill)")
+		flags.BoolVar(&escalateOnStopError, "escalate-on-stop-error", false, "allow TERM/KILL escalation when graceful stop command fails")
 		flags.DurationVar(&termTimeout, "term-timeout", 30*time.Second, "SIGTERM wait timeout")
 		flags.DurationVar(&killTimeout, "kill-timeout", 10*time.Second, "SIGKILL wait timeout")
 	}
@@ -150,6 +151,7 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, load Loader)
 					StartTimeout: startTimeout, NoWait: noWait,
 					StopTimeout: stopTimeout, TermTimeout: termTimeout, KillTimeout: killTimeout,
 					Escalation: escalation, AllowSIGKILL: force,
+					EscalateOnStopError: escalateOnStopError,
 				})
 			}
 		}

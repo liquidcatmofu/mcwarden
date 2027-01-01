@@ -11,7 +11,10 @@ import (
 	"github.com/liquidcatmofu/mcwarden/internal/state"
 )
 
-var errWaitTimeout = errors.New("lifecycle wait deadline exceeded")
+var (
+	errWaitTimeout       = errors.New("lifecycle wait deadline exceeded")
+	errStopCommandFailed = errors.New("minecraft stop command failed")
+)
 
 type Escalation int
 
@@ -35,30 +38,32 @@ type StartOptions struct {
 }
 
 type RestartOptions struct {
-	StartTimeout time.Duration
-	NoWait       bool
-	StopTimeout  time.Duration
-	TermTimeout  time.Duration
-	KillTimeout  time.Duration
-	Escalation   Escalation
-	AllowSIGKILL bool
+	StartTimeout        time.Duration
+	NoWait              bool
+	StopTimeout         time.Duration
+	TermTimeout         time.Duration
+	KillTimeout         time.Duration
+	Escalation          Escalation
+	AllowSIGKILL        bool
+	EscalateOnStopError bool
 }
 
 type Event string
 
 const (
-	StopRequested    Event = "stop_requested"
-	StopTimedOut     Event = "stop_timed_out"
-	TermSent         Event = "term_sent"
-	TermTimedOut     Event = "term_timed_out"
-	KillSent         Event = "kill_sent"
-	KillTimedOut     Event = "kill_timed_out"
-	Stopped          Event = "stopped"
-	StartRequested   Event = "start_requested"
-	ProcessStarted   Event = "process_started"
-	StartupCompleted Event = "startup_completed"
-	StartupTimedOut  Event = "startup_timed_out"
-	StartupExited    Event = "startup_exited"
+	StopRequested     Event = "stop_requested"
+	StopCommandFailed Event = "stop_command_failed"
+	StopTimedOut      Event = "stop_timed_out"
+	TermSent          Event = "term_sent"
+	TermTimedOut      Event = "term_timed_out"
+	KillSent          Event = "kill_sent"
+	KillTimedOut      Event = "kill_timed_out"
+	Stopped           Event = "stopped"
+	StartRequested    Event = "start_requested"
+	ProcessStarted    Event = "process_started"
+	StartupCompleted  Event = "startup_completed"
+	StartupTimedOut   Event = "startup_timed_out"
+	StartupExited     Event = "startup_exited"
 )
 
 // Result keeps operation events separate from the last observed lifecycle state.
@@ -221,7 +226,7 @@ func (s Service) graceful(ctx context.Context, m *mutation, timeout time.Duratio
 			// which is safer than a false intentional result.
 			_ = s.removePreparedExitIntent(ctx, generation, operation)
 		}
-		return fmt.Errorf("minecraft stop: %w", err)
+		return fmt.Errorf("minecraft stop: %w", errors.Join(errStopCommandFailed, err))
 	}
 	if hasPrepared {
 		// The stop is already delivered. Losing the accepted metadata must not
@@ -480,14 +485,17 @@ func (s Service) Stop(ctx context.Context, opts StopOptions) (Result, error) {
 	return result, err
 }
 
-// Restart escalates only after its own wait timeout, never after an arbitrary
-// error. Start is called only after Wait positively confirms the old process
-// exited. One server lock covers stop, escalation, state cleanup, and start.
+// Restart escalates after its own wait timeout, or after a Minecraft stop
+// command failure when EscalateOnStopError is explicitly enabled alongside
+// TERM/KILL escalation. Start is called only after Wait positively confirms
+// the old process exited. One server lock covers stop, escalation, state
+// cleanup, and start.
 func (s Service) Restart(ctx context.Context, opts RestartOptions) (Result, error) {
 	result := Result{Events: []Event{}, State: minecraft.Unknown}
 	if (!opts.NoWait && opts.StartTimeout <= 0) || opts.StopTimeout <= 0 || opts.Escalation < StopOnly || opts.Escalation > WithKill ||
 		(opts.Escalation >= WithTerm && opts.TermTimeout <= 0) ||
-		(opts.Escalation == WithKill && (opts.KillTimeout <= 0 || !opts.AllowSIGKILL)) {
+		(opts.Escalation == WithKill && (opts.KillTimeout <= 0 || !opts.AllowSIGKILL)) ||
+		(opts.EscalateOnStopError && opts.Escalation < WithTerm) {
 		return result, fmt.Errorf("invalid restart timeout or escalation authorization: %w", ErrInvalid)
 	}
 
@@ -517,8 +525,17 @@ func (s Service) Restart(ctx context.Context, opts RestartOptions) (Result, erro
 		return result, err
 	}
 	err = s.graceful(ctx, m, opts.StopTimeout, nil, &result, state.ExitRestart)
+	escalateOnStopErr := opts.EscalateOnStopError && errors.Is(err, errStopCommandFailed)
+	if escalateOnStopErr && ctx.Err() == nil && opts.Escalation >= WithTerm {
+		result.Events = append(result.Events, StopCommandFailed)
+		if gen, hasGen, genErr := s.generation(ctx); genErr == nil && hasGen {
+			if prepared, prepErr := s.prepareExitIntent(ctx, gen, state.ExitRestart); prepErr == nil && prepared {
+				_ = s.acceptExitIntent(ctx, gen, state.ExitRestart)
+			}
+		}
+	}
 	termUnsupported := false
-	if errors.Is(err, errWaitTimeout) && ctx.Err() == nil && opts.Escalation >= WithTerm {
+	if (errors.Is(err, errWaitTimeout) || escalateOnStopErr) && ctx.Err() == nil && opts.Escalation >= WithTerm {
 		// Only an unsupported Signal(TERM), not an unsupported Wait or any
 		// other TERM error, may skip to the explicitly authorized KILL stage.
 		err = s.Runtime.Signal(ctx, runtime.Terminate)

@@ -312,3 +312,53 @@ func TestStatusPartialFailure(t *testing.T) {
 		t.Fatalf("error=%v", err)
 	}
 }
+
+func TestRestartEscalateOnStopError(t *testing.T) {
+	f := &fake{
+		state:         runtime.Running,
+		commandErr:    errTransport,
+		termSignalErr: ErrUnsupported,
+	}
+	result, err := (Service{Runtime: f, Minecraft: f}).Restart(context.Background(), RestartOptions{
+		NoWait: true, StopTimeout: time.Second, TermTimeout: time.Second, KillTimeout: time.Second,
+		Escalation: WithKill, AllowSIGKILL: true, EscalateOnStopError: true,
+	})
+	if err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	wantCalls := []string{"state", "stop", "term", "kill", "wait", "start"}
+	if !reflect.DeepEqual(f.calls, wantCalls) {
+		t.Fatalf("calls=%v want %v", f.calls, wantCalls)
+	}
+	wantEvents := []Event{StopCommandFailed, KillSent, Stopped, StartRequested, ProcessStarted}
+	if !reflect.DeepEqual(result.Events, wantEvents) {
+		t.Fatalf("events=%v want %v", result.Events, wantEvents)
+	}
+}
+
+func TestRestartEscalateOnStopErrorRequiresEscalation(t *testing.T) {
+	f := &fake{state: runtime.Running, commandErr: errTransport}
+	_, err := (Service{Runtime: f, Minecraft: f}).Restart(context.Background(), RestartOptions{
+		NoWait: true, StopTimeout: time.Second,
+		Escalation: StopOnly, EscalateOnStopError: true,
+	})
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("err=%v want ErrInvalid", err)
+	}
+}
+
+func TestRestartEscalateOnStopErrorDoesNotBypassNotRunning(t *testing.T) {
+	f := &fake{state: runtime.Stopped}
+	_, err := (Service{Runtime: f, Minecraft: f}).Restart(context.Background(), RestartOptions{
+		NoWait: true, StopTimeout: time.Second, TermTimeout: time.Second, KillTimeout: time.Second,
+		Escalation: WithKill, AllowSIGKILL: true, EscalateOnStopError: true,
+	})
+	if !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("err=%v want ErrNotRunning", err)
+	}
+	for _, call := range f.calls {
+		if call == "term" || call == "kill" || call == "start" {
+			t.Fatalf("unexpected call %q: %v", call, f.calls)
+		}
+	}
+}
